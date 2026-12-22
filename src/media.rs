@@ -121,3 +121,83 @@ pub fn format_duration(secs: f64) -> String {
         format!("{m}:{s:02}")
     }
 }
+
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) so paths stay
+/// compatible with Explorer, ffmpeg/ffprobe, and UI display.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Normalize a path (canonicalize when possible, without Windows `\\?\` prefix).
+pub fn normalize_path(path: PathBuf) -> PathBuf {
+    let cleaned = strip_verbatim_prefix(path);
+    match cleaned.canonicalize() {
+        Ok(canon) => strip_verbatim_prefix(canon),
+        Err(_) => cleaned,
+    }
+}
+
+/// Compare two paths for equality (case-insensitive on Windows).
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_prefix_handles_standard_and_unc() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Test\a b.png")),
+                PathBuf::from(r"C:\Users\Test\a b.png")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\pic.jpg")),
+                PathBuf::from(r"\\server\share\pic.jpg")
+            );
+        }
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\Users\Test\a.png")),
+            PathBuf::from(r"C:\Users\Test\a.png")
+        );
+    }
+
+    #[test]
+    fn media_kind_detects_extensions_case_insensitively() {
+        assert_eq!(media_kind(Path::new("photo.PNG")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("shot.JpEg")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("iphone.heic")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("clip.MP4")), Some(MediaKind::Video));
+        assert_eq!(media_kind(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn paths_equal_works() {
+        #[cfg(target_os = "windows")]
+        assert!(paths_equal(
+            Path::new(r"C:\Users\PC\Photo 1.png"),
+            Path::new(r"c:\users\pc\photo 1.png")
+        ));
+    }
+}

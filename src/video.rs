@@ -311,6 +311,9 @@ impl VideoPlayer {
                     if let Err(_) = stdout.read_exact(&mut buf) {
                         if !stop_v.load(Ordering::Relaxed) {
                             if let Ok(mut s) = shared.lock() {
+                                if frame_idx == 0 {
+                                    s.error = Some("Video karesi çözümlenemedi.".to_string());
+                                }
                                 s.finished = true;
                             }
                             ctx.request_repaint();

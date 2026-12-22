@@ -89,7 +89,7 @@ impl RustyPhotosApp {
     }
 
     pub fn open_path(&mut self, path: PathBuf) {
-        let canonical = path.canonicalize().unwrap_or(path);
+        let canonical = media::normalize_path(path);
         if !canonical.exists() {
             self.error_message = Some(format!("Dosya bulunamadı: {}", canonical.display()));
             return;
@@ -109,10 +109,11 @@ impl RustyPhotosApp {
 
         if let Some(parent) = canonical.parent() {
             let files = loader::scan_directory(parent);
-            let idx = files.iter().position(|p| p == &canonical);
-            if idx.is_some() {
+            let idx = files.iter().position(|p| media::paths_equal(p, &canonical));
+            if let Some(i) = idx {
+                let target = files[i].clone();
                 self.folder_files = files;
-                self.select_file(canonical, idx);
+                self.select_file(target, Some(i));
             } else {
                 self.folder_files = vec![canonical.clone()];
                 self.select_file(canonical, Some(0));
@@ -1207,7 +1208,10 @@ impl eframe::App for RustyPhotosApp {
         for msg in self.loader.poll(&neighbors) {
             match msg {
                 LoadMessage::Loaded(img) => {
-                    if self.current_path.as_ref() == Some(&img.path)
+                    if self
+                        .current_path
+                        .as_ref()
+                        .is_some_and(|p| media::paths_equal(p, &img.path))
                         && self.current_kind == Some(MediaKind::Image)
                     {
                         self.current_image = Some(img);
@@ -1217,8 +1221,14 @@ impl eframe::App for RustyPhotosApp {
                     }
                 }
                 LoadMessage::Failed { path, error } => {
-                    if self.current_path.as_ref() == Some(&path) {
+                    if self
+                        .current_path
+                        .as_ref()
+                        .is_some_and(|p| media::paths_equal(p, &path))
+                    {
                         self.loading = false;
+                        self.current_image = None;
+                        self.texture = None;
                         self.error_message = Some(error);
                     }
                 }
@@ -1363,10 +1373,80 @@ fn rotate_rgba(src: &image::RgbaImage, steps: u8) -> image::RgbaImage {
 }
 
 pub fn initial_file_from_args() -> Option<PathBuf> {
-    std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .find(|p| p.exists() && (p.is_file() || p.is_dir()))
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    resolve_initial_path(&raw_args)
+}
+
+fn resolve_initial_path(raw_args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    if raw_args.is_empty() {
+        return None;
+    }
+
+    // 1. Check each argument directly (also stripping accidental surrounding quotes).
+    for arg in raw_args {
+        let s = arg.to_string_lossy();
+        let trimmed = s.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.exists() && (p.is_file() || p.is_dir()) {
+            return Some(media::normalize_path(p));
+        }
+    }
+
+    // 2. Fallback: if a launcher/registry entry forgot quotes around `%1`,
+    //    paths with spaces arrive split across multiple arguments.
+    if raw_args.len() > 1 {
+        let joined = raw_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim().trim_matches('"');
+        let p = PathBuf::from(trimmed);
+        if p.exists() && (p.is_file() || p.is_dir()) {
+            return Some(media::normalize_path(p));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs;
+
+    #[test]
+    fn resolve_initial_path_handles_spaces_and_split_args() {
+        let tmp = std::env::temp_dir().join("rusty_photos_arg_test_klasor");
+        let _ = fs::create_dir_all(&tmp);
+        let file = tmp.join("Ekran Görüntüsü 2026 şğıöüç.png");
+        fs::write(&file, b"test").unwrap();
+
+        // Single quoted-style argument
+        let single = vec![file.as_os_str().to_os_string()];
+        assert_eq!(resolve_initial_path(&single), Some(media::normalize_path(file.clone())));
+
+        // Split arguments (simulating unquoted %1 in Windows registry)
+        let split: Vec<OsString> = file
+            .to_string_lossy()
+            .split(' ')
+            .map(OsString::from)
+            .collect();
+        assert_eq!(resolve_initial_path(&split), Some(media::normalize_path(file.clone())));
+
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn resolve_initial_path_returns_none_for_missing() {
+        let args = vec![OsString::from(r"C:\definitely\does\not\exist_12345.png")];
+        assert_eq!(resolve_initial_path(&args), None);
+    }
 }
 
 #[allow(dead_code)]

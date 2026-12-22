@@ -137,21 +137,22 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage, String> {
     let ext = media::ext_lowercase(path).unwrap_or_default();
     let prefer_ffmpeg = media::EXTRA_IMAGE_EXTENSIONS.contains(&ext.as_str());
 
-    if !prefer_ffmpeg {
-        if let Ok(decoded) = decode_native(path, file_size, start) {
-            return Ok(decoded);
+    if prefer_ffmpeg {
+        match decode_with_ffmpeg(path, file_size, start) {
+            Ok(decoded) => return Ok(decoded),
+            Err(ff_err) => {
+                return decode_native(path, file_size, start).map_err(|_| ff_err);
+            }
         }
     }
 
-    // Fallback to ffmpeg for HEIC/HEIF/AVIF/JXL/PSD/EXR/SVG or unusual variants.
-    decode_with_ffmpeg(path, file_size, start)
-        .or_else(|ff_err| {
-            if prefer_ffmpeg {
-                decode_native(path, file_size, start).map_err(|_| ff_err)
-            } else {
-                decode_native(path, file_size, start)
-            }
-        })
+    match decode_native(path, file_size, start) {
+        Ok(decoded) => Ok(decoded),
+        Err(native_err) => {
+            // Fallback to ffmpeg for unusual variants, misnamed files, or codecs not supported natively.
+            decode_with_ffmpeg(path, file_size, start).map_err(|_| native_err)
+        }
+    }
 }
 
 fn decode_native(path: &Path, file_size: u64, start: Instant) -> Result<DecodedImage, String> {
@@ -335,5 +336,50 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::RgbImage;
+
+    #[test]
+    fn natural_cmp_orders_numbers_properly() {
+        assert_eq!(natural_cmp("img2.png", "img10.png"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("IMG1.jpg", "img1.jpg"), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn decode_file_handles_png_and_misnamed_jpeg() {
+        let dir = std::env::temp_dir().join("rusty_photos_loader_test");
+        let _ = fs::create_dir_all(&dir);
+
+        let img = RgbImage::from_fn(16, 12, |x, y| {
+            image::Rgb([(x * 16) as u8, (y * 20) as u8, 128])
+        });
+
+        let png_path = dir.join("ok şğıöüç.png");
+        img.save_with_format(&png_path, ImageFormat::Png).unwrap();
+        let dec = decode_file(&png_path).expect("PNG should decode");
+        assert_eq!((dec.width, dec.height), (16, 12));
+        assert_eq!(dec.format_name, "PNG");
+
+        // JPEG bytes saved with a .png extension
+        let fake_png = dir.join("actually jpeg.png");
+        img.save_with_format(&fake_png, ImageFormat::Jpeg).unwrap();
+        let dec2 = decode_file(&fake_png).expect("misnamed JPEG should decode");
+        assert_eq!((dec2.width, dec2.height), (16, 12));
+        assert_eq!(dec2.format_name, "JPEG");
+
+        // Corrupt file
+        let bad = dir.join("corrupt.png");
+        fs::write(&bad, b"not an image").unwrap();
+        assert!(decode_file(&bad).is_err());
+
+        // Missing file
+        assert!(decode_file(&dir.join("missing.png")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
